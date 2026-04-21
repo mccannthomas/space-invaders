@@ -1,0 +1,160 @@
+#!/usr/bin/env bash
+# ═══════════════════════════════════════════════════════════════════
+#  Revenue MCP Wrapper
+# ═══════════════════════════════════════════════════════════════════
+#
+#  Wraps the Revenue MCP server (stdiomcp-run) with automatic
+#  Salesforce token refresh. Salesforce access tokens expire daily;
+#  this wrapper checks and refreshes them non-interactively before
+#  starting the server.
+#
+#  If the token cannot be refreshed non-interactively (e.g. the
+#  refresh token has also expired), the wrapper exits with an error
+#  and tells the user to re-run stdiomcp-setup manually.
+#
+#  All diagnostic output goes to stderr — stdout is reserved for
+#  the MCP stdio protocol.
+# ═══════════════════════════════════════════════════════════════════
+
+set -eo pipefail
+
+REVENUE_DIR="${HOME}/revenue-mcp-server"
+ENV_FILE="${REVENUE_DIR}/.env"
+TIMESTAMP_FILE="${REVENUE_DIR}/.last-token-refresh"
+REFRESH_INTERVAL_SECONDS=$((12 * 3600))  # 12 hours
+
+log() { echo "[revenue-mcp] $*" >&2; }
+
+# ── Validate revenue-mcp-server is installed ─────────────────────
+if [ ! -d "$REVENUE_DIR" ] || [ ! -f "$REVENUE_DIR/script/stdiomcp-run" ]; then
+  log "ERROR: revenue-mcp-server not found at $REVENUE_DIR"
+  log "Run the revenue-workspace-template setup to install it."
+  exit 1
+fi
+
+cd "$REVENUE_DIR"
+
+# ── Check required tools ─────────────────────────────────────────
+for cmd in jq sf gh; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    log "ERROR: '$cmd' is required but not installed."
+    log "Run the revenue-workspace-template setup to install dependencies."
+    exit 1
+  fi
+done
+
+# ── Source existing .env ─────────────────────────────────────────
+if [ -f "$ENV_FILE" ]; then
+  set -a
+  source "$ENV_FILE"
+  set +a
+fi
+
+# ── Determine Salesforce username ────────────────────────────────
+if [ -z "${SALESFORCE_USERNAME:-}" ]; then
+  gh_user=$(gh api user -q '.login' 2>/dev/null || git config --get github.user 2>/dev/null || true)
+  if [ -n "$gh_user" ]; then
+    SALESFORCE_USERNAME="$(printf '%s' "$gh_user" | tr '[:upper:]' '[:lower:]')@github.com"
+  fi
+fi
+
+# ── Check if refresh is needed (timestamp throttle) ──────────────
+needs_refresh() {
+  # No timestamp = never refreshed via wrapper
+  [ ! -f "$TIMESTAMP_FILE" ] && return 0
+
+  # No token at all
+  [ -z "${SALESFORCE_ACCESS_TOKEN:-}" ] && return 0
+
+  # Check age
+  local last_refresh now age
+  last_refresh=$(cat "$TIMESTAMP_FILE" 2>/dev/null || echo 0)
+  now=$(date +%s)
+  age=$((now - last_refresh))
+  [ "$age" -ge "$REFRESH_INTERVAL_SECONDS" ]
+}
+
+# ── Non-interactive token refresh ────────────────────────────────
+refresh_credentials() {
+  if [ -z "${SALESFORCE_USERNAME:-}" ]; then
+    # If we already have a token, skip refresh rather than failing.
+    if [ -n "${SALESFORCE_ACCESS_TOKEN:-}" ]; then
+      log "Cannot determine Salesforce username — skipping refresh (existing token present)."
+      return 0
+    fi
+    log "WARNING: Cannot determine Salesforce username and no existing token."
+    return 1
+  fi
+
+  log "Refreshing Salesforce credentials for ${SALESFORCE_USERNAME}..."
+
+  # sf org display auto-refreshes the access token using the stored
+  # refresh token — fully non-interactive.
+  local sf_output
+  sf_output=$(sf org display --json --target-org "$SALESFORCE_USERNAME" 2>/dev/null) || {
+    log "ERROR: sf org display failed. Your Salesforce session may have expired."
+    log ""
+    log "  Fix: cd $REVENUE_DIR && ./script/stdiomcp-setup"
+    log ""
+    return 1
+  }
+
+  local status token
+  status=$(echo "$sf_output" | jq -r '.result.connectedStatus // empty')
+  token=$(echo "$sf_output" | jq -r '.result.accessToken // empty')
+
+  if [ "$status" != "Connected" ] || [ -z "$token" ]; then
+    log "ERROR: Salesforce not connected (status: ${status:-unknown})."
+    log ""
+    log "  Fix: cd $REVENUE_DIR && ./script/stdiomcp-setup"
+    log ""
+    return 1
+  fi
+
+  # Export the fresh token for this process
+  export SALESFORCE_ACCESS_TOKEN="$token"
+
+  # Also refresh GitHub/Odometer tokens
+  local gh_token
+  gh_token=$(gh auth token 2>/dev/null || true)
+  if [ -n "$gh_token" ]; then
+    export GITHUB_TOKEN="$gh_token"
+    export ODOMETER_ACCESS_TOKEN="$gh_token"
+  fi
+
+  # Persist to .env atomically (temp file + mv)
+  if [ -f "$ENV_FILE" ]; then
+    local tmp_env
+    tmp_env=$(mktemp "${ENV_FILE}.XXXXXX")
+    # Copy existing .env, stripping the tokens we're about to rewrite
+    grep -v -E '^(SALESFORCE_ACCESS_TOKEN|GITHUB_TOKEN|ODOMETER_ACCESS_TOKEN)=' \
+      "$ENV_FILE" > "$tmp_env" 2>/dev/null || true
+    echo "SALESFORCE_ACCESS_TOKEN=\"${token}\"" >> "$tmp_env"
+    if [ -n "$gh_token" ]; then
+      echo "GITHUB_TOKEN=\"${gh_token}\"" >> "$tmp_env"
+      echo "ODOMETER_ACCESS_TOKEN=\"${gh_token}\"" >> "$tmp_env"
+    fi
+    chmod 600 "$tmp_env"
+    mv "$tmp_env" "$ENV_FILE"
+  fi
+
+  # Update timestamp
+  date +%s > "$TIMESTAMP_FILE"
+
+  log "Credentials refreshed successfully."
+  return 0
+}
+
+# ── Main ─────────────────────────────────────────────────────────
+if needs_refresh; then
+  if ! refresh_credentials; then
+    # Fail-closed: if we needed a refresh and it failed, don't start
+    # a server that will just error on every Salesforce call.
+    log "Cannot start Revenue MCP — credentials are stale."
+    log "Run:  cd $REVENUE_DIR && ./script/stdiomcp-setup"
+    exit 1
+  fi
+fi
+
+# Delegate to upstream stdiomcp-run
+exec ./script/stdiomcp-run
