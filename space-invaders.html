@@ -1,0 +1,609 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Space Invaders</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #000; display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; font-family: 'Courier New', monospace; color: #0f0; overflow: hidden; }
+  canvas { border: 2px solid #0f0; box-shadow: 0 0 20px #0f0; }
+  #ui { width: 600px; display: flex; justify-content: space-between; padding: 6px 0; font-size: 16px; letter-spacing: 2px; }
+  #controls { margin-top: 8px; font-size: 12px; color: #0a0; letter-spacing: 1px; }
+  #mute-btn { position: fixed; top: 10px; right: 14px; background: none; border: 1px solid #0a0; color: #0f0; font-family: 'Courier New', monospace; font-size: 13px; padding: 3px 8px; cursor: pointer; letter-spacing: 1px; }
+  #mute-btn:hover { border-color: #0f0; }
+</style>
+</head>
+<body>
+<div id="ui">
+  <span>SCORE: <span id="score">0</span></span>
+  <span>LEVEL: <span id="level">1</span></span>
+  <span>LIVES: <span id="lives">3</span></span>
+  <span>HI: <span id="hiscore">0</span></span>
+</div>
+<canvas id="c" width="600" height="500"></canvas>
+<div id="controls">← → MOVE &nbsp;|&nbsp; SPACE SHOOT &nbsp;|&nbsp; P PAUSE</div>
+<button id="mute-btn">🔊 MUTE</button>
+
+<script>
+const c = document.getElementById('c');
+const ctx = c.getContext('2d');
+const W = c.width, H = c.height;
+
+// --- sprites (pixel art 11x8 grid encoded as rows of 11 bits) ---
+const SPRITES = {
+  // alien type 0 (top row)
+  0: [
+    [0,0,0,1,1,1,1,1,0,0,0],
+    [0,1,1,1,1,1,1,1,1,1,0],
+    [1,1,0,1,1,1,1,1,0,1,1],
+    [1,1,1,1,1,1,1,1,1,1,1],
+    [0,0,1,0,0,0,0,0,1,0,0],
+    [0,1,0,1,1,0,1,1,0,1,0],
+    [1,0,1,0,0,0,0,0,1,0,1],
+    [0,0,0,1,0,0,0,1,0,0,0],
+  ],
+  // alien type 1 (middle rows)
+  1: [
+    [0,0,1,0,0,0,0,0,1,0,0],
+    [1,0,0,1,0,0,0,1,0,0,1],
+    [1,0,1,1,1,1,1,1,1,0,1],
+    [1,1,1,0,1,1,1,0,1,1,1],
+    [1,1,1,1,1,1,1,1,1,1,1],
+    [0,1,1,1,1,1,1,1,1,1,0],
+    [0,0,1,0,0,0,0,0,1,0,0],
+    [0,1,0,0,0,0,0,0,0,1,0],
+  ],
+  // alien type 2 (bottom rows)
+  2: [
+    [0,0,0,0,1,1,0,0,0,0,0],
+    [0,0,0,1,1,1,1,0,0,0,0],
+    [0,0,1,1,1,1,1,1,0,0,0],
+    [0,1,1,0,1,1,0,1,1,0,0],
+    [1,1,1,1,1,1,1,1,1,1,1],
+    [1,0,1,1,1,1,1,1,1,0,1],
+    [1,0,1,0,0,0,0,0,1,0,1],
+    [0,0,0,1,1,0,1,1,0,0,0],
+  ],
+};
+const ALIEN_COLORS = ['#f0f', '#0ff', '#ff0'];
+
+// --- audio engine ---
+let audioCtx = null;
+let muted = false;
+let marchStep = 0;
+let ufoOsc = null, ufoGain = null;
+
+// The 4 classic march frequencies (Hz), faithful to the arcade original
+const MARCH_NOTES = [160, 120, 100, 80];
+
+function getAudio() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  return audioCtx;
+}
+
+function playTone(freq, type, duration, volume, startTime, endFreq) {
+  if (muted) return;
+  const ac = getAudio();
+  const osc = ac.createOscillator();
+  const gain = ac.createGain();
+  osc.connect(gain);
+  gain.connect(ac.destination);
+  osc.type = type;
+  osc.frequency.setValueAtTime(freq, startTime);
+  if (endFreq !== undefined) osc.frequency.linearRampToValueAtTime(endFreq, startTime + duration);
+  gain.gain.setValueAtTime(volume, startTime);
+  gain.gain.exponentialRampToValueAtTime(0.0001, startTime + duration);
+  osc.start(startTime);
+  osc.stop(startTime + duration);
+}
+
+function sfxShoot() {
+  if (muted) return;
+  const ac = getAudio();
+  const t = ac.currentTime;
+  playTone(880, 'square', 0.04, 0.15, t);
+  playTone(440, 'square', 0.06, 0.10, t + 0.03);
+}
+
+function sfxAlienDie() {
+  if (muted) return;
+  const ac = getAudio();
+  const t = ac.currentTime;
+  playTone(300, 'sawtooth', 0.05, 0.3, t, 100);
+  playTone(200, 'sawtooth', 0.08, 0.2, t + 0.04, 50);
+  playTone(100, 'square',   0.08, 0.15, t + 0.08, 40);
+}
+
+function sfxPlayerDie() {
+  if (muted) return;
+  const ac = getAudio();
+  const t = ac.currentTime;
+  playTone(440, 'sawtooth', 0.12, 0.4, t,        200);
+  playTone(300, 'sawtooth', 0.12, 0.3, t + 0.12, 150);
+  playTone(200, 'sawtooth', 0.15, 0.3, t + 0.24, 80);
+  playTone(100, 'square',   0.20, 0.3, t + 0.38, 40);
+}
+
+function sfxGameOver() {
+  if (muted) return;
+  const ac = getAudio();
+  const t = ac.currentTime;
+  [500, 400, 320, 260, 200, 160].forEach((f, i) => {
+    playTone(f, 'sawtooth', 0.18, 0.35, t + i * 0.18, f * 0.7);
+  });
+}
+
+function sfxUFOBonus() {
+  if (muted) return;
+  const ac = getAudio();
+  const t = ac.currentTime;
+  [800, 1000, 1200, 1000, 800].forEach((f, i) => {
+    playTone(f, 'square', 0.07, 0.2, t + i * 0.06);
+  });
+}
+
+function sfxLevelUp() {
+  if (muted) return;
+  const ac = getAudio();
+  const t = ac.currentTime;
+  [400, 500, 640, 800].forEach((f, i) => {
+    playTone(f, 'square', 0.1, 0.25, t + i * 0.1);
+  });
+}
+
+function startUFOSound() {
+  if (muted || ufoOsc) return;
+  const ac = getAudio();
+  ufoOsc = ac.createOscillator();
+  ufoGain = ac.createGain();
+  const lfo = ac.createOscillator();
+  const lfoGain = ac.createGain();
+  lfo.frequency.value = 8;
+  lfoGain.gain.value = 60;
+  lfo.connect(lfoGain);
+  lfoGain.connect(ufoOsc.frequency);
+  ufoOsc.frequency.value = 220;
+  ufoOsc.type = 'sawtooth';
+  ufoGain.gain.value = 0.12;
+  ufoOsc.connect(ufoGain);
+  ufoGain.connect(ac.destination);
+  lfo.start();
+  ufoOsc.start();
+}
+
+function stopUFOSound() {
+  if (!ufoOsc) return;
+  try { ufoOsc.stop(); } catch(e) {}
+  ufoOsc = null;
+  ufoGain = null;
+}
+
+function playMarchNote() {
+  if (muted) return;
+  const ac = getAudio();
+  const freq = MARCH_NOTES[marchStep % 4];
+  marchStep++;
+  playTone(freq, 'square', 0.06, 0.25, ac.currentTime);
+}
+
+document.getElementById('mute-btn').addEventListener('click', () => {
+  muted = !muted;
+  document.getElementById('mute-btn').textContent = muted ? '🔇 MUTE' : '🔊 MUTE';
+  if (muted) stopUFOSound();
+  else if (ufo) startUFOSound();
+});
+
+// --- game state ---
+let state, score, hiScore, lives, level, paused;
+let player, bullets, alienBullets, aliens, barriers, ufo;
+let alienDir, alienDropNext, alienSpeed, alienMoveTimer;
+let keys = {};
+let shootCooldown = 0;
+let ufoTimer = 0;
+let gameLoop;
+
+function initGame() {
+  score = 0;
+  lives = 3;
+  level = 1;
+  hiScore = parseInt(localStorage.getItem('si_hi') || 0);
+  startLevel();
+}
+
+function startLevel() {
+  paused = false;
+  state = 'playing';
+  marchStep = 0;
+  stopUFOSound();
+  player = { x: W / 2 - 15, y: H - 40, w: 30, h: 18, color: '#0f0' };
+  bullets = [];
+  alienBullets = [];
+  ufo = null;
+  ufoTimer = Math.random() * 600 + 300;
+  alienDir = 1;
+  alienDropNext = false;
+  alienSpeed = Math.max(0.3, 1.0 - (level - 1) * 0.08);
+  alienMoveTimer = 0;
+  buildAliens();
+  buildBarriers();
+  updateUI();
+}
+
+function buildAliens() {
+  aliens = [];
+  const rows = 5, cols = 11;
+  const startX = 30, startY = 60, gx = 50, gy = 40;
+  for (let r = 0; r < rows; r++) {
+    for (let col = 0; col < cols; col++) {
+      const type = r === 0 ? 0 : r < 3 ? 1 : 2;
+      const pts = type === 0 ? 30 : type === 1 ? 20 : 10;
+      aliens.push({ x: startX + col * gx, y: startY + r * gy, w: 30, h: 20, type, pts, frame: 0, alive: true });
+    }
+  }
+}
+
+function buildBarriers() {
+  barriers = [];
+  const bx = [80, 200, 320, 440];
+  for (const bx_ of bx) {
+    for (let bxi = 0; bxi < 22; bxi++) {
+      for (let byi = 0; byi < 12; byi++) {
+        // rounded top shape
+        if (byi < 4 && (bxi < 3 || bxi > 18)) continue;
+        if (byi >= 8 && bxi >= 8 && bxi <= 13) continue;
+        barriers.push({ x: bx_ + bxi * 4, y: H - 100 + byi * 4, w: 4, h: 4, hp: 3 });
+      }
+    }
+  }
+}
+
+function updateUI() {
+  document.getElementById('score').textContent = score;
+  document.getElementById('level').textContent = level;
+  document.getElementById('lives').textContent = lives;
+  document.getElementById('hiscore').textContent = hiScore;
+}
+
+function drawSprite(type, x, y, w, h, color, frame) {
+  const rows = SPRITES[type];
+  const cols = rows[0].length;
+  const pw = w / cols;
+  const ph = h / rows.length;
+  ctx.fillStyle = color;
+  // alternate frames: mirror horizontally
+  for (let r = 0; r < rows.length; r++) {
+    for (let cc = 0; cc < cols; cc++) {
+      const col = frame === 1 ? cols - 1 - cc : cc;
+      if (rows[r][col]) {
+        ctx.fillRect(Math.round(x + cc * pw), Math.round(y + r * ph), Math.ceil(pw), Math.ceil(ph));
+      }
+    }
+  }
+}
+
+function drawPlayer() {
+  const { x, y, w, h } = player;
+  ctx.fillStyle = '#0f0';
+  // body
+  ctx.fillRect(x + 12, y, 6, 4);
+  ctx.fillRect(x + 4, y + 4, 22, 10);
+  ctx.fillRect(x, y + 10, 30, 8);
+  // nozzle
+  ctx.fillRect(x + 13, y - 4, 4, 4);
+}
+
+function drawUFO() {
+  if (!ufo) return;
+  ctx.fillStyle = '#f00';
+  ctx.beginPath();
+  ctx.ellipse(ufo.x + 20, ufo.y + 8, 20, 8, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillRect(ufo.x + 6, ufo.y, 28, 10);
+  ctx.fillStyle = '#faa';
+  ctx.fillRect(ufo.x + 10, ufo.y + 2, 5, 5);
+  ctx.fillRect(ufo.x + 18, ufo.y + 2, 5, 5);
+  ctx.fillRect(ufo.x + 26, ufo.y + 2, 5, 5);
+}
+
+function shoot() {
+  if (bullets.length < 3 && shootCooldown <= 0) {
+    bullets.push({ x: player.x + 13, y: player.y - 4, w: 4, h: 12, vy: -8 });
+    shootCooldown = 15;
+    sfxShoot();
+  }
+}
+
+function alienShoot() {
+  const alive = aliens.filter(a => a.alive);
+  if (!alive.length) return;
+  // only bottom aliens in each column can shoot
+  const cols = {};
+  for (const a of alive) {
+    const col = Math.round(a.x / 50);
+    if (!cols[col] || a.y > cols[col].y) cols[col] = a;
+  }
+  const shooters = Object.values(cols);
+  if (!shooters.length) return;
+  const shooter = shooters[Math.floor(Math.random() * shooters.length)];
+  alienBullets.push({ x: shooter.x + 13, y: shooter.y + 20, w: 3, h: 10, vy: 4 + level * 0.3 });
+}
+
+function tick() {
+  if (paused || state !== 'playing') return;
+
+  shootCooldown--;
+
+  // player movement
+  if (keys['ArrowLeft'] || keys['a']) player.x = Math.max(0, player.x - 5);
+  if (keys['ArrowRight'] || keys['d']) player.x = Math.min(W - player.w, player.x + 5);
+  if (keys[' '] || keys['ArrowUp']) shoot();
+
+  // move player bullets
+  bullets = bullets.filter(b => b.y > -b.h);
+  for (const b of bullets) b.y += b.vy;
+
+  // move alien bullets
+  alienBullets = alienBullets.filter(b => b.y < H);
+  for (const b of alienBullets) b.y += b.vy;
+
+  // move aliens
+  const aliveAliens = aliens.filter(a => a.alive);
+  alienMoveTimer++;
+  const moveInterval = Math.max(5, Math.round(60 * alienSpeed * (aliveAliens.length / 55)));
+  if (alienMoveTimer >= moveInterval) {
+    alienMoveTimer = 0;
+    for (const a of aliveAliens) a.frame ^= 1;
+    playMarchNote();
+
+    if (alienDropNext) {
+      for (const a of aliveAliens) a.y += 20;
+      alienDir *= -1;
+      alienDropNext = false;
+    } else {
+      for (const a of aliveAliens) a.x += 12 * alienDir;
+      const minX = Math.min(...aliveAliens.map(a => a.x));
+      const maxX = Math.max(...aliveAliens.map(a => a.x + a.w));
+      if (minX <= 0 || maxX >= W) alienDropNext = true;
+    }
+
+    // random alien shoot
+    if (Math.random() < 0.25 + level * 0.03) alienShoot();
+  }
+
+  // UFO
+  ufoTimer--;
+  if (ufoTimer <= 0 && !ufo) {
+    ufo = { x: -40, y: 30, w: 40, h: 16, pts: [50, 100, 150, 300][Math.floor(Math.random() * 4)] };
+    ufoTimer = Math.random() * 800 + 400;
+    startUFOSound();
+  }
+  if (ufo) {
+    ufo.x += 2;
+    if (ufo.x > W + 50) { ufo = null; stopUFOSound(); }
+  }
+
+  // bullet vs alien
+  for (const b of bullets) {
+    for (const a of aliveAliens) {
+      if (collide(b, a)) {
+        a.alive = false;
+        b.y = -999;
+        score += a.pts;
+        sfxAlienDie();
+        if (score > hiScore) { hiScore = score; localStorage.setItem('si_hi', hiScore); }
+        updateUI();
+      }
+    }
+    // bullet vs UFO
+    if (ufo && collide(b, ufo)) {
+      score += ufo.pts;
+      if (score > hiScore) { hiScore = score; localStorage.setItem('si_hi', hiScore); }
+      showUFOScore(ufo);
+      stopUFOSound();
+      sfxUFOBonus();
+      ufo = null;
+      b.y = -999;
+      updateUI();
+    }
+    // bullet vs barriers
+    for (const bar of barriers) {
+      if (bar.hp > 0 && collide(b, bar)) {
+        bar.hp--;
+        b.y = -999;
+      }
+    }
+  }
+
+  // alien bullet vs player
+  for (const b of alienBullets) {
+    if (collide(b, { x: player.x, y: player.y, w: player.w, h: player.h })) {
+      b.y = -999;
+      lives--;
+      sfxPlayerDie();
+      updateUI();
+      if (lives <= 0) { state = 'gameover'; sfxGameOver(); return; }
+      player.x = W / 2 - 15;
+    }
+    // alien bullet vs barriers
+    for (const bar of barriers) {
+      if (bar.hp > 0 && collide(b, bar)) {
+        bar.hp--;
+        b.y = -999;
+      }
+    }
+  }
+
+  // aliens reach player row
+  for (const a of aliveAliens) {
+    if (a.y + a.h >= player.y) { state = 'gameover'; sfxGameOver(); return; }
+  }
+
+  // win
+  if (!aliveAliens.length) {
+    level++;
+    sfxLevelUp();
+    setTimeout(() => startLevel(), 1000);
+    state = 'levelup';
+    updateUI();
+  }
+}
+
+let ufoScores = [];
+function showUFOScore(ufo) {
+  ufoScores.push({ x: ufo.x, y: ufo.y, text: ufo.pts, timer: 60 });
+}
+
+function collide(a, b) {
+  return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+}
+
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+  // starfield
+  ctx.fillStyle = 'rgba(255,255,255,0.4)';
+  for (const s of stars) ctx.fillRect(s.x, s.y, s.size, s.size);
+
+  if (state === 'start') {
+    drawStartScreen();
+    return;
+  }
+
+  // barriers
+  for (const b of barriers) {
+    if (b.hp <= 0) continue;
+    const alpha = b.hp / 3;
+    ctx.fillStyle = `rgba(0,200,0,${alpha})`;
+    ctx.fillRect(b.x, b.y, b.w, b.h);
+  }
+
+  // aliens
+  for (const a of aliens) {
+    if (!a.alive) continue;
+    drawSprite(a.type, a.x, a.y, a.w, a.h, ALIEN_COLORS[a.type], a.frame);
+  }
+
+  // UFO
+  drawUFO();
+
+  // UFO score popups
+  ufoScores = ufoScores.filter(s => s.timer-- > 0);
+  for (const s of ufoScores) {
+    ctx.fillStyle = `rgba(255,50,50,${s.timer / 60})`;
+    ctx.font = 'bold 14px Courier New';
+    ctx.fillText(s.text, s.x, s.y);
+  }
+
+  // player
+  drawPlayer();
+
+  // bullets
+  ctx.fillStyle = '#0f0';
+  for (const b of bullets) ctx.fillRect(b.x, b.y, b.w, b.h);
+
+  ctx.fillStyle = '#f80';
+  for (const b of alienBullets) {
+    // zigzag
+    ctx.fillRect(b.x, b.y, b.w, 4);
+    ctx.fillRect(b.x + b.w, b.y + 4, b.w, 4);
+    ctx.fillRect(b.x, b.y + 8, b.w, 4);
+  }
+
+  // ground line
+  ctx.fillStyle = '#0f0';
+  ctx.fillRect(0, H - 20, W, 2);
+
+  if (state === 'gameover') drawGameOver();
+  if (state === 'levelup') drawLevelUp();
+  if (paused && state === 'playing') drawPaused();
+}
+
+function drawStartScreen() {
+  ctx.fillStyle = '#0f0';
+  ctx.font = 'bold 48px Courier New';
+  ctx.textAlign = 'center';
+  ctx.fillText('SPACE', W / 2, 160);
+  ctx.fillText('INVADERS', W / 2, 220);
+  ctx.font = '16px Courier New';
+  ctx.fillStyle = '#0a0';
+  ctx.fillText('SCORE TABLE', W / 2, 290);
+  ctx.fillStyle = '#f0f'; ctx.fillText('= 30 PTS', W / 2 + 50, 330);
+  drawSprite(0, W / 2 - 85, 320, 22, 16, '#f0f', 0);
+  ctx.fillStyle = '#0ff'; ctx.fillText('= 20 PTS', W / 2 + 50, 360);
+  drawSprite(1, W / 2 - 85, 350, 22, 16, '#0ff', 0);
+  ctx.fillStyle = '#ff0'; ctx.fillText('= 10 PTS', W / 2 + 50, 390);
+  drawSprite(2, W / 2 - 85, 380, 22, 16, '#ff0', 0);
+  ctx.fillStyle = '#f00'; ctx.fillText('= ??? PTS', W / 2 + 50, 420);
+  ctx.fillStyle = '#0f0';
+  ctx.font = (Date.now() % 1000 < 500) ? '18px Courier New' : '0px Courier New';
+  ctx.fillText('PRESS SPACE TO PLAY', W / 2, 460);
+  ctx.textAlign = 'left';
+}
+
+function drawGameOver() {
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#f00';
+  ctx.font = 'bold 48px Courier New';
+  ctx.textAlign = 'center';
+  ctx.fillText('GAME OVER', W / 2, H / 2 - 20);
+  ctx.font = '20px Courier New';
+  ctx.fillStyle = '#0f0';
+  ctx.fillText(`SCORE: ${score}`, W / 2, H / 2 + 30);
+  ctx.font = '16px Courier New';
+  ctx.fillStyle = '#0a0';
+  ctx.fillText('PRESS SPACE TO RESTART', W / 2, H / 2 + 70);
+  ctx.textAlign = 'left';
+}
+
+function drawLevelUp() {
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#ff0';
+  ctx.font = 'bold 36px Courier New';
+  ctx.textAlign = 'center';
+  ctx.fillText(`LEVEL ${level}!`, W / 2, H / 2);
+  ctx.textAlign = 'left';
+}
+
+function drawPaused() {
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#ff0';
+  ctx.font = 'bold 36px Courier New';
+  ctx.textAlign = 'center';
+  ctx.fillText('PAUSED', W / 2, H / 2);
+  ctx.textAlign = 'left';
+}
+
+// starfield
+const stars = Array.from({ length: 80 }, () => ({
+  x: Math.random() * W,
+  y: Math.random() * H,
+  size: Math.random() < 0.2 ? 2 : 1,
+}));
+
+// input
+window.addEventListener('keydown', e => {
+  keys[e.key] = true;
+  if (e.key === 'p' || e.key === 'P') {
+    if (state === 'playing') paused = !paused;
+  }
+  if (e.key === ' ') {
+    e.preventDefault();
+    if (state === 'start') { initGame(); return; }
+    if (state === 'gameover') { initGame(); return; }
+  }
+});
+window.addEventListener('keyup', e => { keys[e.key] = false; });
+
+// game loop
+state = 'start';
+function loop() {
+  tick();
+  draw();
+  requestAnimationFrame(loop);
+}
+loop();
+</script>
+</body>
+</html>
